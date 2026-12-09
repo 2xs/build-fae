@@ -9,7 +9,7 @@
      */
 
     .ifdef FAE1_FOOTER
-    .equ CRT0_MAGIC,      0xFAEC0D10
+    .equ CRT0_MAGIC,      0x100DECFA  @ FA EC 0D 10 loaded as a little-endian word
     .ifdef OXIDE_SE_ABI
     .equ FAE_FOOTER_SIZE, 28
     .else
@@ -72,6 +72,13 @@
     ldr     r0, [r4, #20]
     str     r0, [sp, #L_ENTRY_OFFSET]
     .else
+    mov     r1, r6
+    adds    r1, #35                    @ ISA descriptor low byte at EOF - 9
+    ldrb    r1, [r1]
+    movs    r0, #15
+    ands    r1, r0
+    lsls    r1, r1, #2
+    subs    r6, r6, r1                 @ skip ISA words to reach XiPFS ABI words
     ldr     r0, [r6, #20]
     str     r0, [sp, #L_RAM_SIZE]
     ldr     r0, [r6, #16]

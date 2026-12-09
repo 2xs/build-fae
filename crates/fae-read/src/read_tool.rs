@@ -367,7 +367,7 @@ fn decode_xipfs_footer(argv0: &str, filename: &str, image: &[u8]) -> XipfsFooter
             format: FormatInfo::Facade12,
         };
     }
-    if magic != fae_core::fae1::MAGIC_AND_VERSION {
+    if magic.swap_bytes() != fae_core::fae1::MAGIC_AND_VERSION {
         if (constants::MAGIC_NUMBER..=(constants::MAGIC_NUMBER | 0xFF)).contains(&magic) {
             die_on_invalid_file(
                 argv0,
@@ -661,7 +661,7 @@ pub fn run(args: &[String]) -> Result<(), i32> {
                 abi.family, abi.extra_word_count
             );
             println!("- Generic extra fields : {extra_words:08X?}");
-            println!("- CRC-32/ISO-HDLC : 0x{crc:08X} (OK)");
+            println!("- CRC-32/ISO-HDLC correction : 0x{crc:08X} (file residue: 0)");
         }
     }
 

@@ -26,9 +26,12 @@ availability is an execution-environment and ABI concern, not an ISA feature.
 
 ## Common Encoding
 
-- All words are unsigned 32-bit little-endian values.
+- Words are unsigned 32-bit values. In FAE 1.0 the magic/version, ISA and ABI
+  descriptors are big-endian. The generic count, CRC correction and all extension
+  words are little-endian. Legacy `--facade12` uses little-endian throughout.
 - The common footer is anchored at the end of the file.
-- Additional-word counts are bounded to `0..=15`.
+- The 8-bit generic count allows 0 to 255 additional words. The 4-bit ISA
+  and ABI counts each allow 0 to 15 additional words.
 - Footer sizes and offsets are derived with checked arithmetic.
 
 ## FAE 1.0 Footer
@@ -36,10 +39,10 @@ availability is an execution-environment and ABI concern, not an ISA feature.
 | Offset from end | Field |
 | ---: | --- |
 | `-4` | magic and version, `0xFAEC0D10` |
-| `-8` | ISA descriptor |
-| `-12` | ABI descriptor |
-| `-16` | generic additional-field descriptor |
-| `-20` | CRC-32/ISO-HDLC |
+| `-8` | CRC-32 correction (little-endian) |
+| `-12` | ISA descriptor (big-endian) |
+| `-16` | ABI descriptor (big-endian) |
+| `-20` | generic additional-field descriptor (little-endian) |
 
 The generic descriptor uses bits `7..0` as its additional-word count. Bits
 `31..16` are RFU; bits `15..8` are reserved as zero in FAE 1.0. The initial
@@ -49,9 +52,8 @@ The ISA descriptor contains `family:u8`, `subgroup:u8`, twelve family-specific
 inline bits, then a four-bit ISA additional-word count. The ABI descriptor
 contains a 28-bit family ID followed by a four-bit ABI additional-word count.
 
-Reading from the fixed words toward decreasing addresses yields generic
-additional word zero and remaining generic words, then ISA words, then ABI
-words. Their physical low-to-high byte order is consequently reversed.
+Reading from the fixed words toward decreasing addresses yields ISA words, then ABI words, then generic
+words, starting at index zero within each group. Their physical low-to-high byte order is consequently reversed.
 
 ```text
 footer_size = 4 * (5 + extra_word_count
@@ -59,9 +61,10 @@ footer_size = 4 * (5 + extra_word_count
                      + abi_extra_word_count)
 ```
 
-The CRC uses CRC-32/ISO-HDLC as implemented by `crc32fast`. It covers every byte
-of the file, including padding and all footer words, while treating the four CRC
-bytes as zero.
+The producer computes CRC-32/ISO-HDLC over the prefix ending just before
+the CRC field (including padding and descriptors), XORs it with `0xCA85AA8F`,
+writes the result little-endian, and appends the literal bytes `FA EC 0D 10`.
+The reader verifies that CRC-32/ISO-HDLC over the complete file equals zero.
 
 A generic reader first recognizes the final magic, reads the three counts,
 derives and bounds-checks the footer size, verifies the CRC, and only then calls
@@ -85,8 +88,8 @@ low-to-high order is:
 
 ```text
 startup_code_size, entrypoint_offset, rom_ram_size, rom_size,
-got_size, ram_size, crc32, extra_fields_descriptor,
-0xFACADE16, isa_descriptor, 0xFAEC0D10
+got_size, ram_size, extra_fields_descriptor,
+0xFACADE16, isa_descriptor, crc_correction, 0xFAEC0D10
 ```
 
 The entrypoint may carry the ARM Thumb bit in bit zero. The writable runtime
@@ -152,8 +155,8 @@ With no generic or ISA additional word, the Oxide SE footer is 28 bytes. Its
 physical low-to-high order is:
 
 ```text
-packed_memory_requirements, profile_and_minimum_version, crc32,
-extra_fields_descriptor, 0xAC1DA992, isa_descriptor, 0xFAEC0D10
+packed_memory_requirements, profile_and_minimum_version, extra_fields_descriptor,
+0xAC1DA992, isa_descriptor, crc_correction, 0xFAEC0D10
 ```
 
 Section sizes, the internal entrypoint, GOT details and RT0 size are not public
@@ -200,6 +203,10 @@ Its early XiPFS RT0 metadata is unchanged. `build_fae --facade12` and
 Readers recognize both formats during migration.
 
 ## Versioning
+
+FAE 1.0 uses the on-disk magic `FA EC 0D 10`. Readers reject the superseded
+`10 0D EC FA` encoding. The separate `--facade12` format retains its original
+footer and magic bytes `12 DE CA FA`.
 
 Adding an ISA or ABI identifier extends the registry without changing
 `0xFAEC0D10`. Only a change to common framing or reading rules requires a new

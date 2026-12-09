@@ -6,17 +6,16 @@ The next FAE footer must describe the executable ISA independently from the
 runtime ABI. It must remain extensible without assigning an exhaustive CPU or
 ABI catalogue in advance.
 
-All footer words use the same little-endian encoding as the current
-`0xFACADE12` format. The footer is addressed backwards from the end of the FAE
+FAE 1.0 uses big-endian magic, ISA and ABI identifiers and little-endian data words. The footer is addressed backwards from the end of the FAE
 file. Its fixed words are:
 
 | Offset from end | Field |
 | --- | --- |
 | `-4` | FAE format magic and version: `0xFAEC0D10` for FAE 1.0 |
-| `-8` | ISA descriptor |
-| `-12` | ABI descriptor |
-| `-16` | generic additional-field descriptor |
-| `-20` | CRC-32 of the complete FAE file |
+| `-8` | CRC-32 correction (little-endian) |
+| `-12` | ISA descriptor (big-endian) |
+| `-16` | ABI descriptor (big-endian) |
+| `-20` | generic additional-field descriptor (little-endian) |
 
 The ISA descriptor has this layout:
 
@@ -56,8 +55,7 @@ The generic additional-field descriptor uses its low eight bits as its word
 count; bits 31..16 are RFU and bits 15..8 are reserved as zero in FAE 1.0. The initial producer emits the descriptor value
 `0x00000000`, hence no generic additional word. The four low bits of the ISA and ABI descriptors
 encode between zero and fifteen additional words. Reading backwards from the
-fixed footer, generic additional word zero comes first, followed by ISA words
-and then ABI words. The footer size is therefore:
+fixed footer, the groups are ISA, ABI and generic, starting at index zero within each group. The footer size is therefore:
 
 ```text
 footer_size = 4 * (5 + extra_word_count + isa_extra_word_count + abi_extra_word_count)
@@ -65,10 +63,10 @@ footer_size = 4 * (5 + extra_word_count + isa_extra_word_count + abi_extra_word_
 
 The CRC word is a format-level field rather than an ABI-specific field, so a
 generic reader can validate an image before interpreting either descriptor.
-Use CRC-32/ISO-HDLC (the CRC implemented by `crc32fast`), store it as a
-little-endian word, and compute it over the complete FAE byte sequence,
-including padding and every footer word, while treating the four CRC bytes as
-zero. This validates the payload and the footer received by a loader.
+The producer computes CRC-32/ISO-HDLC over the prefix ending just before
+the CRC field (including padding and descriptors), XORs it with `0xCA85AA8F`,
+writes the result little-endian, and appends the literal bytes `FA EC 0D 10`.
+The reader verifies that CRC-32/ISO-HDLC over the complete file equals zero.
 
 ### XiPFS ABI Profile
 
@@ -122,7 +120,7 @@ after the Rustlet RT0 and are not exposed as public ABI fields.
 - [x] Define canonical encoding and validation of the optional RISC-V ISA text
   carried by ISA additional words.
 - [x] Implement CRC-32/ISO-HDLC generation and validation over the complete FAE
-  image with the stored CRC field treated as zero during computation.
+  image including the stored CRC correction, expecting zero.
 - [x] Implement the XiPFS `0xFACADE16` ABI profile and verify that it preserves
   every field actually emitted by the current 28-byte `0xFACADE12` footer.
 - [x] Correct `docs/fae-format.md`, which still describes an obsolete 32-byte

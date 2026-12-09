@@ -1,7 +1,8 @@
-use crc32fast::Hasher;
 use std::fmt;
 
 pub const MAGIC_AND_VERSION: u32 = 0xFAEC_0D10;
+// XOR with CRC-32/ISO-HDLC of the prefix to give residue zero after FA EC 0D 10.
+pub const CRC_CORRECTION: u32 = 0xCA85_AA8F;
 pub const FIXED_WORD_COUNT: usize = 5;
 pub const FIXED_SIZE: usize = FIXED_WORD_COUNT * 4;
 pub const MAX_EXTRA_WORDS: usize = 15;
@@ -40,7 +41,7 @@ pub enum Error {
     Truncated,
     InvalidMagic(u32),
     FooterSizeOverflow,
-    CrcMismatch { stored: u32, computed: u32 },
+    CrcMismatch { residue: u32 },
     WrongAbi { expected: u32, actual: u32 },
     WrongExtraWordCount { expected: usize, actual: usize },
     InvalidRustletProfile(u16),
@@ -155,6 +156,7 @@ impl Footer {
         abi_family: u32,
         abi_extra_words: Vec<u32>,
     ) -> Result<Self, Error> {
+        generic_word_count(extra_words.len())?;
         Ok(Self {
             isa: IsaDescriptor::new(family, subgroup, inline_bits, isa_extra_words.len())?,
             abi: AbiDescriptor::new(abi_family, abi_extra_words.len())?,
@@ -166,7 +168,7 @@ impl Footer {
 
     pub fn size(&self) -> Result<usize, Error> {
         footer_size(
-            self.extra_words.len(),
+            generic_word_count(self.extra_words.len())?,
             self.isa.extra_word_count,
             self.abi.extra_word_count,
         )
@@ -178,30 +180,24 @@ impl Footer {
         image.reserve(footer_size);
 
         // Extras are physically reversed so backward reading yields logical order.
-        for word in self.abi_extra_words.iter().rev() {
-            push_word(image, *word);
+        for words in [
+            &self.extra_words,
+            &self.abi_extra_words,
+            &self.isa_extra_words,
+        ] {
+            for word in words.iter().rev() {
+                push_word(image, *word);
+            }
         }
-        for word in self.isa_extra_words.iter().rev() {
-            push_word(image, *word);
-        }
-        for word in self.extra_words.iter().rev() {
-            push_word(image, *word);
-        }
-        push_word(image, 0);
         push_word(
             image,
-            u32::try_from(self.extra_words.len()).map_err(|_| Error::FooterSizeOverflow)?,
+            u32::from(generic_word_count(self.extra_words.len())?),
         );
-        push_word(image, self.abi.encode());
-        push_word(image, self.isa.encode());
-        push_word(image, MAGIC_AND_VERSION);
-
-        let crc_offset = image
-            .len()
-            .checked_sub(20)
-            .ok_or(Error::FooterSizeOverflow)?;
-        let crc = crc32_with_zeroed_field(image, crc_offset)?;
-        image[crc_offset..crc_offset + 4].copy_from_slice(&crc.to_le_bytes());
+        image.extend_from_slice(&self.abi.encode().to_be_bytes());
+        image.extend_from_slice(&self.isa.encode().to_be_bytes());
+        let correction = crc32fast::hash(image) ^ CRC_CORRECTION;
+        push_word(image, correction);
+        image.extend_from_slice(&MAGIC_AND_VERSION.to_be_bytes());
         Ok(())
     }
 }
@@ -210,39 +206,30 @@ pub fn decode(image: &[u8]) -> Result<DecodedFooter, Error> {
     if image.len() < FIXED_SIZE {
         return Err(Error::Truncated);
     }
-    let magic = read_word_from_end(image, 4)?;
+    let magic = read_word_from_end(image, 4)?.swap_bytes();
     if magic != MAGIC_AND_VERSION {
         return Err(Error::InvalidMagic(magic));
     }
 
-    let isa = IsaDescriptor::decode(read_word_from_end(image, 8)?);
-    let abi = AbiDescriptor::decode(read_word_from_end(image, 12)?);
-    let extra_descriptor = read_word_from_end(image, 16)?;
+    let isa = IsaDescriptor::decode(read_word_from_end(image, 12)?.swap_bytes());
+    let abi = AbiDescriptor::decode(read_word_from_end(image, 16)?.swap_bytes());
+    let extra_descriptor = read_word_from_end(image, 20)?;
     if extra_descriptor & 0xFFFF_FF00 != 0 {
         return Err(Error::InvalidExtraFieldsDescriptor(extra_descriptor));
     }
-    let extra_count = (extra_descriptor & 0xFF) as usize;
+    let extra_count = (extra_descriptor & 0xFF) as u8;
     let footer_size = footer_size(extra_count, isa.extra_word_count, abi.extra_word_count)?;
     if footer_size > image.len() {
         return Err(Error::Truncated);
     }
 
-    let stored_crc = read_word_from_end(image, 20)?;
-    let crc_offset = image.len() - 20;
-    let computed_crc = crc32_with_zeroed_field(image, crc_offset)?;
-    if stored_crc != computed_crc {
-        return Err(Error::CrcMismatch {
-            stored: stored_crc,
-            computed: computed_crc,
-        });
+    let stored_crc = read_word_from_end(image, 8)?;
+    let residue = crc32fast::hash(image);
+    if residue != 0 {
+        return Err(Error::CrcMismatch { residue });
     }
 
     let mut distance = 24usize;
-    let mut extra_words = Vec::with_capacity(extra_count);
-    for _ in 0..extra_count {
-        extra_words.push(read_word_from_end(image, distance)?);
-        distance = distance.checked_add(4).ok_or(Error::FooterSizeOverflow)?;
-    }
     let mut isa_extra_words = Vec::with_capacity(usize::from(isa.extra_word_count));
     for _ in 0..isa.extra_word_count {
         isa_extra_words.push(read_word_from_end(image, distance)?);
@@ -251,6 +238,12 @@ pub fn decode(image: &[u8]) -> Result<DecodedFooter, Error> {
     let mut abi_extra_words = Vec::with_capacity(usize::from(abi.extra_word_count));
     for _ in 0..abi.extra_word_count {
         abi_extra_words.push(read_word_from_end(image, distance)?);
+        distance = distance.checked_add(4).ok_or(Error::FooterSizeOverflow)?;
+    }
+
+    let mut extra_words = Vec::with_capacity(usize::from(extra_count));
+    for _ in 0..extra_count {
+        extra_words.push(read_word_from_end(image, distance)?);
         distance = distance.checked_add(4).ok_or(Error::FooterSizeOverflow)?;
     }
 
@@ -274,9 +267,16 @@ fn checked_count(kind: &'static str, count: usize) -> Result<u8, Error> {
     u8::try_from(count).map_err(|_| Error::TooManyExtraWords { kind, count })
 }
 
-fn footer_size(extra_count: usize, isa_count: u8, abi_count: u8) -> Result<usize, Error> {
+fn generic_word_count(count: usize) -> Result<u8, Error> {
+    u8::try_from(count).map_err(|_| Error::TooManyExtraWords {
+        kind: "generic",
+        count,
+    })
+}
+
+fn footer_size(extra_count: u8, isa_count: u8, abi_count: u8) -> Result<usize, Error> {
     FIXED_WORD_COUNT
-        .checked_add(extra_count)
+        .checked_add(usize::from(extra_count))
         .and_then(|v| v.checked_add(usize::from(isa_count)))
         .and_then(|v| v.checked_add(usize::from(abi_count)))
         .and_then(|v| v.checked_mul(4))
@@ -312,18 +312,6 @@ fn read_word_from_end(image: &[u8], distance: usize) -> Result<u32, Error> {
         .try_into()
         .map_err(|_| Error::Truncated)?;
     Ok(u32::from_le_bytes(bytes))
-}
-
-pub fn crc32_with_zeroed_field(image: &[u8], crc_offset: usize) -> Result<u32, Error> {
-    let crc_end = crc_offset.checked_add(4).ok_or(Error::FooterSizeOverflow)?;
-    if crc_end > image.len() {
-        return Err(Error::Truncated);
-    }
-    let mut hasher = Hasher::new();
-    hasher.update(&image[..crc_offset]);
-    hasher.update(&[0; 4]);
-    hasher.update(&image[crc_end..]);
-    Ok(hasher.finalize())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,9 +538,60 @@ mod tests {
         assert_eq!(decoded.footer_size, 44);
         assert_eq!(decoded.footer, footer);
         assert_eq!(XipfsProfile::decode(&decoded.footer).unwrap(), profile);
-        assert_eq!(&image[image.len() - 4..], &MAGIC_AND_VERSION.to_le_bytes());
+        assert_eq!(&image[image.len() - 4..], &MAGIC_AND_VERSION.to_be_bytes());
         assert_eq!(read_word_from_end(&image, 24).unwrap(), 12);
         assert_eq!(read_word_from_end(&image, 44).unwrap(), 64);
+    }
+
+    #[test]
+    fn mixed_extensions_match_wire_format() {
+        let footer = Footer::new(
+            1,
+            2,
+            0,
+            vec![0x55, 0x66],
+            vec![0x11, 0x22],
+            registry::abi::OXIDE_SE,
+            vec![0x33, 0x44],
+        )
+        .unwrap();
+        let mut image = b"FAE".to_vec();
+        footer.append_to(&mut image).unwrap();
+        let mut expected = b"FAE".to_vec();
+        for word in [0x66u32, 0x55, 0x44, 0x33, 0x22, 0x11, 2] {
+            expected.extend_from_slice(&word.to_le_bytes());
+        }
+        expected.extend_from_slice(&[0xAC, 0x1D, 0xA9, 0x92, 0x01, 0x02, 0x00, 0x02]);
+        expected.extend_from_slice(&0x85E4CD0Au32.to_le_bytes());
+        expected.extend_from_slice(&[0xFA, 0xEC, 0x0D, 0x10]);
+        assert_eq!(image, expected);
+        assert_eq!(crc32fast::hash(&image), 0);
+        assert_eq!(decode(&image).unwrap().footer, footer);
+        let len = image.len();
+        image[len - 4..].reverse();
+        assert!(matches!(decode(&image), Err(Error::InvalidMagic(_))));
+    }
+
+    #[test]
+    fn generic_word_count_at_wire_limit() {
+        let mut footer = Footer::new(1, 1, 0, (0..255).collect(), vec![], 1, vec![]).unwrap();
+        let mut image = b"payload".to_vec();
+        footer.append_to(&mut image).unwrap();
+        assert_eq!(read_word_from_end(&image, 20).unwrap(), 255);
+        assert_eq!(decode(&image).unwrap().footer, footer);
+
+        footer.extra_words.push(255);
+        let error = Error::TooManyExtraWords {
+            kind: "generic",
+            count: 256,
+        };
+        let original = image.clone();
+        assert_eq!(footer.append_to(&mut image), Err(error.clone()));
+        assert_eq!(image, original);
+        assert_eq!(
+            Footer::new(1, 1, 0, footer.extra_words, vec![], 1, vec![]),
+            Err(error)
+        );
     }
 
     #[test]
@@ -560,7 +599,13 @@ mod tests {
         let (footer, _) = arm_xipfs_footer();
         let mut image = b"payload".to_vec();
         footer.append_to(&mut image).unwrap();
-        for index in [0, image.len() - 4, image.len() - 24, image.len() - 44] {
+        for index in [
+            0,
+            image.len() - 4,
+            image.len() - 8,
+            image.len() - 24,
+            image.len() - 44,
+        ] {
             let mut corrupted = image.clone();
             corrupted[index] ^= 0x80;
             assert!(matches!(
